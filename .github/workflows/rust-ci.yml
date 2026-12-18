@@ -1,0 +1,133 @@
+# Reusable CI for Rust tools: runs the repository checks on Linux and builds
+# and tests every release target natively. Read-only: no secrets, no
+# publishing. Called from each tool's ci.yml, see README.md.
+name: Rust CI
+
+on:
+  workflow_call:
+    inputs:
+      targets:
+        description: JSON array of target triples to build and test
+        type: string
+        default: '["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]'
+      toolchain:
+        description: Rust toolchain, e.g. stable or 1.92.0
+        type: string
+        default: stable
+      check-script:
+        description: Repository check script run on Linux; empty runs fmt, clippy and tests instead
+        type: string
+        default: ./check.sh
+      cargo-deny:
+        description: Install cargo-deny for the check script
+        type: boolean
+        default: false
+      linux-packages:
+        description: Space-separated apt packages needed to build on Linux
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: Checks (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux packages
+        if: inputs.linux-packages != ''
+        env:
+          PACKAGES: ${{ inputs.linux-packages }}
+        run: |
+          sudo apt-get update
+          # Word splitting is intended: the input is a package list.
+          # shellcheck disable=SC2086
+          sudo apt-get install --yes --no-install-recommends $PACKAGES
+
+      - name: Install Rust
+        env:
+          TOOLCHAIN: ${{ inputs.toolchain }}
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup default "$TOOLCHAIN"
+          rustc --version --verbose
+
+      - name: Install cargo-deny
+        if: inputs.cargo-deny
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: Run checks
+        env:
+          CHECK_SCRIPT: ${{ inputs.check-script }}
+        run: |
+          if [[ -n "$CHECK_SCRIPT" && -f "$CHECK_SCRIPT" ]]; then
+            "$CHECK_SCRIPT"
+          elif [[ -n "$CHECK_SCRIPT" && "$CHECK_SCRIPT" != ./check.sh ]]; then
+            echo "::error::Check script not found: $CHECK_SCRIPT"
+            exit 1
+          else
+            cargo fmt --all -- --check
+            cargo clippy --locked --all-targets -- -D warnings
+            cargo test --locked
+          fi
+
+  build:
+    name: Build and test ${{ matrix.target }}
+    runs-on: ${{ contains(matrix.target, 'windows') && 'windows-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.targets) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Keep LF line endings on Windows, as in the repository and on Linux.
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+
+      - name: Check out commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux packages
+        if: runner.os == 'Linux' && inputs.linux-packages != ''
+        env:
+          PACKAGES: ${{ inputs.linux-packages }}
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install --yes --no-install-recommends $PACKAGES
+
+      - name: Install Rust
+        env:
+          TOOLCHAIN: ${{ inputs.toolchain }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustup default "$TOOLCHAIN"
+          rustc --version --verbose
+
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --locked --target "$TARGET"
+
+      - name: Test
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo test --locked --no-fail-fast --target "$TARGET"

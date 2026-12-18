@@ -1,0 +1,419 @@
+# Reusable release workflow for Rust tools, called from each tool's
+# release.yml on a pushed tag v<version>. Validates tag and version, builds
+# every target natively, packages flat archives, and publishes them with
+# SHA256SUMS as a GitHub release (draft first, published once every target
+# succeeded). See README.md for inputs and docs/deployment-concept.md for
+# the reasoning.
+name: Rust release
+
+on:
+  workflow_call:
+    inputs:
+      binary:
+        description: Name of the binary target to release
+        type: string
+        required: true
+      package:
+        description: Cargo package containing the binary; empty means the same as binary
+        type: string
+        default: ''
+      display-name:
+        description: Name used in the release title; empty means the same as binary
+        type: string
+        default: ''
+      targets:
+        description: JSON array of target triples to build
+        type: string
+        default: '["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]'
+      toolchain:
+        description: Rust toolchain, e.g. stable or 1.92.0
+        type: string
+        default: stable
+      run-tests:
+        description: Run cargo test on each target before building
+        type: boolean
+        default: true
+      version-check:
+        description: Require "<binary> --version" to print "<binary> <version>"
+        type: boolean
+        default: true
+      require-static-vcruntime:
+        description: Fail if a Windows binary imports VCRUNTIME140.dll
+        type: boolean
+        default: true
+      max-binary-size-mb:
+        description: Fail if the binary is larger than this; 0 disables the check
+        type: number
+        default: 0
+      archive-name:
+        description: Archive name without extension; placeholders {binary}, {version}, {target}
+        type: string
+        default: '{binary}-{version}-{target}'
+      bare-binary:
+        description: Also upload the bare binary next to the archive (single-target repositories only)
+        type: boolean
+        default: false
+      extra-files:
+        description: 'Extra archive files, one per line: "[linux:|windows:] <glob> [=> <dest>]"'
+        type: string
+        default: ''
+      linux-packages:
+        description: Space-separated apt packages needed to build on Linux
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Validate tag and version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Require a version tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ "$REF_TYPE" != tag ]]; then
+            echo "::error::Start releases by pushing a tag v<version>, not from $REF_TYPE $TAG."
+            exit 1
+          fi
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+          if [[ ! "$TAG" =~ $semver ]]; then
+            echo "::error::Tag $TAG is not v<major>.<minor>.<patch>[-<pre-release>]."
+            exit 1
+          fi
+
+      - name: Validate inputs
+        env:
+          TARGETS: ${{ inputs.targets }}
+          ARCHIVE_NAME: ${{ inputs.archive-name }}
+          BARE_BINARY: ${{ inputs.bare-binary }}
+        run: |
+          count=$(jq 'length' <<<"$TARGETS")
+          if (( count == 0 )); then
+            echo "::error::targets must name at least one target."
+            exit 1
+          fi
+          if (( count > 1 )) && [[ "$ARCHIVE_NAME" != *'{target}'* ]]; then
+            echo "::error::archive-name must contain {target} when building several targets."
+            exit 1
+          fi
+          if [[ "$BARE_BINARY" == true ]] && (( count > 1 )); then
+            echo "::error::bare-binary needs exactly one target, otherwise asset names collide."
+            exit 1
+          fi
+
+      - name: Check out tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require the commit on the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH"; then
+            echo "::error::The tagged commit $GITHUB_SHA is not on $DEFAULT_BRANCH."
+            exit 1
+          fi
+
+      - name: Compare tag with Cargo.toml and Cargo.lock
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+          PACKAGE: ${{ inputs.package || inputs.binary }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 |
+            jq -r --arg p "$PACKAGE" '.packages[] | select(.name == $p) | .version')
+          if [[ -z "$version" ]]; then
+            echo "::error::Package $PACKAGE not found in the workspace."
+            exit 1
+          fi
+          if [[ "v$version" != "$TAG" ]]; then
+            echo "::error::Tag $TAG does not match version $version of $PACKAGE in Cargo.toml."
+            exit 1
+          fi
+          lock_version=$(awk -v p="$PACKAGE" '
+            $0 == "name = \"" p "\"" { found = 1; next }
+            found && /^version = / { gsub(/"/, "", $3); print $3; exit }' Cargo.lock)
+          if [[ "$lock_version" != "$version" ]]; then
+            echo "::error::Cargo.lock has $PACKAGE ${lock_version:-<missing>}, expected $version."
+            exit 1
+          fi
+          prerelease=false
+          if [[ "$version" == *-* ]]; then
+            prerelease=true
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$TAG"
+            echo "prerelease=$prerelease"
+          } >>"$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: validate
+    runs-on: ${{ contains(matrix.target, 'windows') && 'windows-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        target: ${{ fromJSON(inputs.targets) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      BINARY: ${{ inputs.binary }}
+      PACKAGE: ${{ inputs.package || inputs.binary }}
+      VERSION: ${{ needs.validate.outputs.version }}
+      EXE: ${{ contains(matrix.target, 'windows') && '.exe' || '' }}
+    steps:
+      # Keep LF line endings on Windows, as in the repository and on Linux.
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+
+      - name: Check out tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install Linux packages
+        if: runner.os == 'Linux' && inputs.linux-packages != ''
+        env:
+          PACKAGES: ${{ inputs.linux-packages }}
+        run: |
+          sudo apt-get update
+          # Word splitting is intended: the input is a package list.
+          # shellcheck disable=SC2086
+          sudo apt-get install --yes --no-install-recommends $PACKAGES
+
+      - name: Install Rust
+        env:
+          TOOLCHAIN: ${{ inputs.toolchain }}
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustup default "$TOOLCHAIN"
+          rustc --version --verbose
+
+      - name: Test
+        if: inputs.run-tests
+        run: cargo test --locked --target "$TARGET"
+
+      - name: Build release binary
+        run: |
+          cargo build --release --locked --package "$PACKAGE" --bin "$BINARY" --target "$TARGET"
+          exe="target/$TARGET/release/$BINARY$EXE"
+          if [[ ! -f "$exe" ]]; then
+            echo "::error::The build did not produce $exe."
+            exit 1
+          fi
+          echo "BINARY_PATH=$exe" >>"$GITHUB_ENV"
+
+      - name: Check version output
+        if: inputs.version-check
+        run: |
+          actual=$("$BINARY_PATH" --version | tr -d '\r')
+          expected="$BINARY $VERSION"
+          echo "$actual"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::Expected '$expected' from --version, got '$actual'."
+            exit 1
+          fi
+
+      - name: Check for a static VC++ runtime
+        if: runner.os == 'Windows' && inputs.require-static-vcruntime
+        run: |
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          dumpbin=$("$vswhere" -latest -products '*' \
+            -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | tr -d '\r' | head -n 1)
+          if [[ -z "$dumpbin" ]]; then
+            echo "::error::dumpbin.exe not found."
+            exit 1
+          fi
+          dependents=$("$(cygpath -u "$dumpbin")" -nologo -dependents "$(cygpath -w "$BINARY_PATH")")
+          echo "$dependents"
+          if grep -qi 'vcruntime' <<<"$dependents"; then
+            echo "::error::$BINARY$EXE imports the VC++ runtime; link it statically with static_vcruntime."
+            exit 1
+          fi
+
+      - name: Check binary size
+        if: inputs.max-binary-size-mb > 0
+        env:
+          MAX_MB: ${{ inputs.max-binary-size-mb }}
+        run: |
+          size=$(wc -c <"$BINARY_PATH")
+          max=$(( MAX_MB * 1024 * 1024 ))
+          echo "Binary size: $size bytes (limit $max)"
+          if (( size > max )); then
+            echo "::error::$BINARY$EXE is larger than $MAX_MB MB."
+            exit 1
+          fi
+
+      - name: Package
+        env:
+          ARCHIVE_NAME: ${{ inputs.archive-name }}
+          EXTRA_FILES: ${{ inputs.extra-files }}
+          BARE_BINARY: ${{ inputs.bare-binary }}
+          OS: ${{ runner.os }}
+        run: |
+          name=${ARCHIVE_NAME//\{binary\}/$BINARY}
+          name=${name//\{version\}/$VERSION}
+          name=${name//\{target\}/$TARGET}
+          stage="$PWD/.package-stage"
+          mkdir -p "$stage" dist
+
+          cp -- "$BINARY_PATH" "$stage/"
+          for file in README.md LICENSE; do
+            if [[ -f "$file" ]]; then
+              cp -- "$file" "$stage/"
+            fi
+          done
+
+          # Lines: "[linux:|windows:] <glob> [=> <dest>]". Without a
+          # destination the path relative to the repository root is kept; a
+          # destination ending in / is a directory, otherwise a file name.
+          os=${OS,,}
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            if [[ -z "$line" || "$line" == \#* ]]; then
+              continue
+            fi
+            if [[ "$line" =~ ^(linux|windows):[[:space:]]*(.*)$ ]]; then
+              if [[ "${BASH_REMATCH[1]}" != "$os" ]]; then
+                continue
+              fi
+              line=${BASH_REMATCH[2]}
+            fi
+            glob=$line
+            dest=''
+            if [[ "$line" == *' => '* ]]; then
+              glob=${line%% => *}
+              dest=${line#* => }
+            fi
+            mapfile -t sources < <(compgen -G "$glob" || true)
+            if (( ${#sources[@]} == 0 )); then
+              echo "::error::extra-files pattern matches nothing: $glob"
+              exit 1
+            fi
+            for source in "${sources[@]}"; do
+              if [[ -z "$dest" ]]; then
+                target_path="$stage/$source"
+              elif [[ "$dest" == */ ]]; then
+                target_path="$stage/$dest$(basename -- "$source")"
+              elif (( ${#sources[@]} == 1 )); then
+                target_path="$stage/$dest"
+              else
+                echo "::error::$glob matches several files; its destination must end in /."
+                exit 1
+              fi
+              mkdir -p -- "$(dirname -- "$target_path")"
+              cp -- "$source" "$target_path"
+            done
+          done <<<"$EXTRA_FILES"
+
+          # Flat archives: the binary sits at the archive root.
+          if [[ "$OS" == Windows ]]; then
+            archive="dist/$name.zip"
+            (cd "$stage" && 7z a -tzip -mx=9 "$OLDPWD/$archive" -- * >/dev/null)
+            # Skip the archive's own entry, which is the first "Path =" line.
+            entries=$(7z l -slt "$archive" | sed -n 's/^Path = //p' | tail -n +2 | tr '\\' '/')
+          else
+            archive="dist/$name.tar.gz"
+            (cd "$stage" && tar -czf "$OLDPWD/$archive" -- *)
+            entries=$(tar -tzf "$archive")
+          fi
+          echo "$entries"
+          if ! grep -qx -- "$BINARY$EXE" <<<"$entries"; then
+            echo "::error::$archive does not contain $BINARY$EXE at its root."
+            exit 1
+          fi
+
+          if [[ "$BARE_BINARY" == true ]]; then
+            cp -- "$BINARY_PATH" "dist/$BINARY$EXE"
+          fi
+          ls -l dist
+
+      - name: Upload package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.validate.outputs.tag }}
+      VERSION: ${{ needs.validate.outputs.version }}
+      PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+      TITLE: ${{ inputs.display-name || inputs.binary }}
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+
+      - name: Require that no release exists for the tag
+        run: |
+          # Lists drafts as well, which the tag lookup does not return.
+          tags=$(gh api "repos/$GH_REPO/releases" --paginate --jq '.[].tag_name')
+          if grep -Fxq -- "$TAG" <<<"$tags"; then
+            echo "::error::A release (possibly a draft) for $TAG already exists; published assets are never replaced."
+            exit 1
+          fi
+
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum -- * >SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest build provenance
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+
+      - name: Create draft release
+        run: |
+          flags=()
+          if [[ "$PRERELEASE" == true ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" dist/* --draft --verify-tag \
+            --title "$TITLE $VERSION" --generate-notes "${flags[@]}"
+
+      - name: Publish release
+        run: gh release edit "$TAG" --draft=false
