@@ -9,7 +9,7 @@
 # Usage: install-tool.sh [OPTIONS] OWNER/REPO [VERSION]
 #        Use -h or --help for detailed usage
 #
-# Version: 1.1.0
+# Version: 1.1.1
 # Author: Mathias Koch
 # Date: 2026-12-21
 
@@ -17,7 +17,7 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 
 readonly SCRIPT_NAME="install-tool.sh"
-readonly SCRIPT_VERSION="1.1.0"
+readonly SCRIPT_VERSION="1.1.1"
 readonly API_URL="https://api.github.com"
 
 # Options
