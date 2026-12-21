@@ -9,22 +9,22 @@
 # Usage: install-tool.sh [OPTIONS] OWNER/REPO [VERSION]
 #        Use -h or --help for detailed usage
 #
-# Version: 1.0.0
+# Version: 1.1.0
 # Author: Mathias Koch
-# Date: 2026-12-18
+# Date: 2026-12-21
 
 set -Eeuo pipefail
 IFS=$'\n\t'
 
 readonly SCRIPT_NAME="install-tool.sh"
-readonly SCRIPT_VERSION="1.0.0"
+readonly SCRIPT_VERSION="1.1.0"
 readonly API_URL="https://api.github.com"
 
 # Options
 DRY_RUN=0
 VERBOSE=0
 FORCE=0
-APP=0
+KIND=""
 RESTART=0
 MODE="release"
 FROM_FILE=""
@@ -44,6 +44,8 @@ DATA_HOME=""
 # Working state
 TMP_DIR=""
 AUTH_HEADER=""
+INSTALL_KIND=""
+REMOVE_KIND=""
 
 # Colours for output, only on a terminal
 if [[ -t 1 && -t 2 ]]; then
@@ -94,10 +96,16 @@ SHA-256 digest GitHub reports for the asset (or the release's SHA256SUMS),
 and installed per user, without admin rights:
 
   CLI tool         ~/.local/bin/<binary>
-  App (--app)      Windows: %LOCALAPPDATA%\\Programs\\<binary>\\ plus a
+  App              Windows: %LOCALAPPDATA%\\Programs\\<binary>\\ plus a
                    Start-menu shortcut
                    Linux:   ~/.local/bin/<binary> plus the archive's share/
                    files in \${XDG_DATA_HOME:-~/.local/share}
+
+The kind is taken from --app or --cli, otherwise from an existing
+installation, otherwise from the install-tool.json in the release archive;
+without any of these the tool is installed as a CLI tool. --app or --cli
+against an existing installation of the other kind moves the tool: the new
+kind is installed and the old installation removed.
 
 A running executable is renamed out of the way, so updates never need to
 stop a process first. Each installation writes a receipt, which --all and
@@ -108,7 +116,9 @@ Arguments:
   VERSION              Release version, e.g. 1.2.0 or v1.2.0 (default: latest)
 
 Options:
-  -a, --app            Install with the app layout (see above)
+  -a, --app            Install as an app, overriding the kind found otherwise
+  -c, --cli            Install as a CLI tool, overriding the kind found
+                       otherwise
   -r, --restart        Restart the tool afterwards if it was running
   -F, --from-file FILE Install a locally built binary instead of a release
   -N, --name NAME      Binary name, if it cannot be derived from the asset
@@ -132,8 +142,9 @@ Environment:
 Examples:
   $SCRIPT_NAME MathiasCodes/repmon-rust
   $SCRIPT_NAME MathiasCodes/repmon-rust 1.2.0
-  $SCRIPT_NAME --app --restart MathiasCodes/vpn-watch
-  $SCRIPT_NAME --app --from-file target/docker-windows/release/vpn-watch.exe
+  $SCRIPT_NAME --restart MathiasCodes/vpn-watch
+  $SCRIPT_NAME --from-file target/docker-windows/release/vpn-watch.exe
+  $SCRIPT_NAME --cli MathiasCodes/repmon-rust
   $SCRIPT_NAME --all
 EOF
 }
@@ -161,13 +172,24 @@ parse_options() {
     if [[ $rc -ne 4 ]]; then
         error "enhanced getopt (util-linux) is required"
     fi
-    parsed=$(getopt -o arF:N:Alfnvh --long app,restart,from-file:,name:,all,list,force,dry-run,verbose,help,version \
+    parsed=$(getopt -o acrF:N:Alfnvh --long app,cli,restart,from-file:,name:,all,list,force,dry-run,verbose,help,version \
         -n "$SCRIPT_NAME" -- "$@") || show_usage
     eval set -- "$parsed"
 
     while true; do
         case "$1" in
-            -a|--app) APP=1; shift ;;
+            -a|--app|-c|--cli)
+                local kind="app"
+                if [[ "$1" == -c || "$1" == --cli ]]; then
+                    kind="cli"
+                fi
+                if [[ -n "$KIND" && "$KIND" != "$kind" ]]; then
+                    printf '%s: --app and --cli exclude each other\n' "$SCRIPT_NAME" >&2
+                    show_usage
+                fi
+                KIND="$kind"
+                shift
+                ;;
             -r|--restart) RESTART=1; shift ;;
             -F|--from-file) MODE="file"; FROM_FILE="$2"; shift 2 ;;
             -N|--name) NAME="$2"; shift 2 ;;
@@ -300,6 +322,128 @@ write_receipt() {
     verbose "Receipt: $path"
 }
 
+# Print the receipt files of a tool, at most one per kind. On Linux both
+# kinds share one receipt.
+# Arguments: $1 binary name
+tool_receipts() {
+    local cli app
+    cli=$(receipt_path "$1" cli)
+    app=$(receipt_path "$1" app)
+    if [[ -f "$cli" ]]; then
+        printf '%s\n' "$cli"
+    fi
+    if [[ "$app" != "$cli" && -f "$app" ]]; then
+        printf '%s\n' "$app"
+    fi
+    return 0
+}
+
+# Decide the kind before anything is downloaded: the requested kind wins,
+# otherwise the kind the tool is installed as. Sets INSTALL_KIND (empty when
+# the release manifest decides) and REMOVE_KIND (the installation of the
+# other kind to remove afterwards, if any).
+# Arguments: $1 binary name
+plan_kind() {
+    local receipt kind
+    local -a kinds=()
+    while IFS= read -r receipt; do
+        kinds+=("$(receipt_field "$receipt" kind)")
+    done < <(tool_receipts "$1")
+    INSTALL_KIND="$KIND"
+    REMOVE_KIND=""
+    if [[ -z "$KIND" ]]; then
+        [[ ${#kinds[@]} -le 1 ]] || error "$1 is installed as both app and cli; use --app or --cli to keep one"
+        INSTALL_KIND="${kinds[0]:-}"
+        return 0
+    fi
+    for kind in "${kinds[@]}"; do
+        if [[ "$kind" != "$KIND" ]]; then
+            REMOVE_KIND="$kind"
+        fi
+    done
+    return 0
+}
+
+# Print the kind a release archive declares in install-tool.json, if any.
+# Arguments: $1 extracted archive directory
+manifest_kind() {
+    local manifest="$1/install-tool.json" kind
+    if [[ ! -f "$manifest" ]]; then
+        return 0
+    fi
+    kind=$(jq -r '.kind // ""' "$manifest") || error "install-tool.json in the package is not valid JSON"
+    [[ "$kind" == "cli" || "$kind" == "app" ]] || error "invalid kind in install-tool.json: '$kind'"
+    printf '%s\n' "$kind"
+}
+
+# Print the Start-menu shortcut path of a Windows app.
+# Arguments: $1 binary name
+shortcut_path() {
+    printf '%s/Microsoft/Windows/Start Menu/Programs/%s.lnk\n' "$(cygpath -u "$APPDATA")" "$1"
+}
+
+# Remove a tool's installation of the given kind after it was installed as
+# the other kind. On Linux both kinds share the binary and the receipt, so
+# only an app's share/ files are removed, as far as the payload names them.
+# Arguments: $1 binary name, $2 kind to remove, $3 payload directory
+remove_installation() {
+    local name="$1" kind="$2" payload="$3" path file
+    if [[ "$OS_KIND" == "linux" ]]; then
+        if [[ "$kind" == "cli" ]]; then
+            return 0
+        fi
+        if [[ ! -d "$payload/share" ]]; then
+            warning "Desktop entries and icons of $name in $DATA_HOME are kept"
+            return 0
+        fi
+        while IFS= read -r -d '' file; do
+            path="$DATA_HOME/${file#"$payload/share/"}"
+            if [[ $DRY_RUN -eq 1 ]]; then
+                info "Would remove $path"
+            else
+                rm -f -- "$path"
+                verbose "Removed: $path"
+            fi
+        done < <(find "$payload/share" -type f -print0)
+        return 0
+    fi
+
+    if [[ "$kind" == "app" ]]; then
+        path="$APP_ROOT/$name"
+    else
+        path="$BIN_DIR/$name$EXE"
+    fi
+    if [[ $DRY_RUN -eq 1 ]]; then
+        info "Would remove the $kind installation in $path"
+        return 0
+    fi
+    rm -f -- "$(receipt_path "$name" "$kind")"
+    if [[ "$kind" == "app" ]]; then
+        rm -f -- "$(shortcut_path "$name")"
+    fi
+    if rm -rf -- "$path" 2>/dev/null; then
+        success "Removed the $kind installation in $path"
+    else
+        warning "Could not remove $path completely; delete it once $name has stopped"
+    fi
+    return 0
+}
+
+# Install a payload as the given kind and remove the installation of the
+# other kind, if there is one.
+# Arguments: $1 payload directory, $2 binary name, $3 repo, $4 version,
+#            $5 kind, $6 kind to remove (may be empty)
+install_kind() {
+    if [[ -n "$6" ]]; then
+        info "Moving $2 from $6 to $5"
+    fi
+    install_payload "$1" "$2" "$3" "$4" "$5"
+    if [[ -n "$6" ]]; then
+        remove_installation "$2" "$6" "$1"
+    fi
+    return 0
+}
+
 # Return 0 if a process of the binary is running.
 # Arguments: $1 binary name
 is_running() {
@@ -341,19 +485,19 @@ replace_file() {
 # Create or update the Start-menu shortcut for a Windows app.
 # Arguments: $1 binary name, $2 executable path
 create_shortcut() {
-    local programs
-    programs="$(cygpath -u "$APPDATA")/Microsoft/Windows/Start Menu/Programs"
+    local shortcut
+    shortcut="$(shortcut_path "$1")"
     if ! command -v pwsh >/dev/null 2>&1; then
         warning "pwsh not found; no Start-menu shortcut created"
         return 0
     fi
-    SHORTCUT="$(cygpath -w "$programs/$1.lnk")" \
+    SHORTCUT="$(cygpath -w "$shortcut")" \
         SHORTCUT_TARGET="$(cygpath -w "$2")" \
         SHORTCUT_DIR="$(cygpath -w "$(dirname -- "$2")")" \
         pwsh -NoProfile -NonInteractive -Command \
         '$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:SHORTCUT); $s.TargetPath = $env:SHORTCUT_TARGET; $s.WorkingDirectory = $env:SHORTCUT_DIR; $s.Save()' ||
         error "could not create the Start-menu shortcut"
-    verbose "Shortcut: $programs/$1.lnk"
+    verbose "Shortcut: $shortcut"
 }
 
 # Install share/ files from an archive on Linux, filling in @BINARY@ in
@@ -416,13 +560,11 @@ restart_tool() {
 }
 
 # Install an extracted payload (a directory with the binary at its root).
-# Arguments: $1 payload directory, $2 binary name, $3 repo, $4 version
+# Arguments: $1 payload directory, $2 binary name, $3 repo, $4 version,
+#            $5 kind (cli|app)
 install_payload() {
-    local payload="$1" name="$2" repo="$3" version="$4"
-    local kind="cli" was_running=0 exe file
-    if [[ $APP -eq 1 ]]; then
-        kind="app"
-    fi
+    local payload="$1" name="$2" repo="$3" version="$4" kind="$5"
+    local was_running=0 exe file
     [[ -f "$payload/$name$EXE" ]] || error "$name$EXE not found in the package"
 
     if [[ "$kind" == "app" && "$OS_KIND" == "windows" ]]; then
@@ -443,7 +585,7 @@ install_payload() {
     if [[ "$kind" == "app" && "$OS_KIND" == "windows" ]]; then
         while IFS= read -r -d '' file; do
             replace_file "$file" "$APP_ROOT/$name/${file#"$payload"/}"
-        done < <(find "$payload" -type f -print0)
+        done < <(find "$payload" -type f ! -path "$payload/install-tool.json" -print0)
         create_shortcut "$name" "$exe"
     else
         replace_file "$payload/$name$EXE" "$exe"
@@ -484,7 +626,7 @@ expected_sha256() {
 # Install the release of REPO matching VERSION (latest if empty).
 install_release() {
     local release="$TMP_DIR/release.json" url tag version
-    local matches asset_id asset_name asset_digest expected actual name receipt
+    local matches asset_id asset_name asset_digest expected actual name receipt declared
     if [[ -z "$VERSION" ]]; then
         url="$API_URL/repos/$REPO/releases/latest"
     else
@@ -513,10 +655,13 @@ install_release() {
         [[ -n "$name" && "$name" != "$asset_name" ]] || error "cannot derive the binary name from $asset_name; use --name"
     fi
 
-    receipt=$(receipt_path "$name" "$([[ $APP -eq 1 ]] && echo app || echo cli)")
-    if [[ $FORCE -eq 0 && -f "$receipt" && "$(receipt_field "$receipt" version)" == "$version" ]]; then
-        success "$name $version is already installed"
-        return 0
+    plan_kind "$name"
+    if [[ $FORCE -eq 0 && -n "$INSTALL_KIND" && -z "$REMOVE_KIND" ]]; then
+        receipt=$(receipt_path "$name" "$INSTALL_KIND")
+        if [[ -f "$receipt" && "$(receipt_field "$receipt" version)" == "$version" ]]; then
+            success "$name $version is already installed"
+            return 0
+        fi
     fi
 
     info "Downloading $asset_name ($tag)..."
@@ -533,12 +678,18 @@ install_release() {
     else
         tar -xzf "$TMP_DIR/$asset_name" -C "$TMP_DIR/payload"
     fi
-    install_payload "$TMP_DIR/payload" "$name" "$REPO" "$version"
+    declared=$(manifest_kind "$TMP_DIR/payload")
+    if [[ -z "$INSTALL_KIND" ]]; then
+        INSTALL_KIND="${declared:-cli}"
+    elif [[ -z "$KIND" && -n "$declared" && "$declared" != "$INSTALL_KIND" ]]; then
+        warning "$name is installed as $INSTALL_KIND, but the release declares $declared; use --$declared to move it"
+    fi
+    install_kind "$TMP_DIR/payload" "$name" "$REPO" "$version" "$INSTALL_KIND" "$REMOVE_KIND"
 }
 
 # Install a locally built binary; keeps the repo of an existing receipt.
 install_file() {
-    local file="$FROM_FILE" name="$NAME" kind="cli" receipt repo=""
+    local file="$FROM_FILE" name="$NAME" receipt repo=""
     if [[ "$OS_KIND" == "windows" ]]; then
         file="$(cygpath -u "$file")"
     fi
@@ -547,16 +698,15 @@ install_file() {
         name="$(basename -- "$file")"
         name="${name%.[eE][xX][eE]}"
     fi
-    if [[ $APP -eq 1 ]]; then
-        kind="app"
-    fi
-    receipt=$(receipt_path "$name" "$kind")
-    if [[ -f "$receipt" ]]; then
-        repo=$(receipt_field "$receipt" repo)
-    fi
+    plan_kind "$name"
+    while IFS= read -r receipt; do
+        if [[ -z "$repo" ]]; then
+            repo=$(receipt_field "$receipt" repo)
+        fi
+    done < <(tool_receipts "$name")
     mkdir -p -- "$TMP_DIR/payload"
     cp -- "$file" "$TMP_DIR/payload/$name$EXE"
-    install_payload "$TMP_DIR/payload" "$name" "$repo" "local"
+    install_kind "$TMP_DIR/payload" "$name" "$repo" "local" "${INSTALL_KIND:-cli}" "$REMOVE_KIND"
 }
 
 # Print all receipt files, one per line.
@@ -583,21 +733,26 @@ list_tools() {
     return 0
 }
 
-# Update every tool with a receipt; each runs in a subshell so one failure
-# does not stop the others.
+# Update every tool with a receipt in the kind it is installed as; each runs
+# in a subshell so one failure does not stop the others.
 update_all() {
-    local receipt repo name kind failed=0
+    local receipt repo name failed=0
+    local -A seen=()
     while IFS= read -r receipt; do
         repo=$(receipt_field "$receipt" repo)
         name=$(receipt_field "$receipt" name)
-        kind=$(receipt_field "$receipt" kind)
+        # A tool installed as both kinds has two receipts; install_release
+        # reports that once.
+        if [[ -n "${seen[$name]:-}" ]]; then
+            continue
+        fi
+        seen[$name]=1
         if [[ -z "$repo" ]]; then
             warning "Skipping $name: installed from a file without a known repository"
             continue
         fi
         if ! (
-            REPO="$repo" VERSION="" NAME="$name"
-            if [[ "$kind" == "app" ]]; then APP=1; else APP=0; fi
+            REPO="$repo" VERSION="" NAME="$name" KIND=""
             TMP_DIR="$(mktemp -d "$TMP_DIR/update.XXXXXX")"
             install_release
         ); then

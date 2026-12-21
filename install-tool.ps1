@@ -8,7 +8,13 @@
     the release's SHA256SUMS), and installs it per user, without admin rights:
 
       CLI tool     ~\.local\bin\<binary>.exe
-      App (-App)   %LOCALAPPDATA%\Programs\<binary>\ plus a Start-menu shortcut
+      App          %LOCALAPPDATA%\Programs\<binary>\ plus a Start-menu shortcut
+
+    The kind is taken from -App or -Cli, otherwise from an existing
+    installation, otherwise from the install-tool.json in the release archive;
+    without any of these the tool is installed as a CLI tool. -App or -Cli
+    against an existing installation of the other kind moves the tool: the
+    new kind is installed and the old installation removed.
 
     A running executable is renamed out of the way, so updates never need to
     stop a process first. Each installation writes a receipt, which -All and
@@ -26,7 +32,10 @@
     Release version, e.g. 1.2.0 or v1.2.0. Default: latest release.
 
 .PARAMETER App
-    Install with the app layout.
+    Install with the app layout, overriding the kind found otherwise.
+
+.PARAMETER Cli
+    Install as a CLI tool, overriding the kind found otherwise.
 
 .PARAMETER Restart
     Restart the tool afterwards if it was running.
@@ -56,18 +65,21 @@
     pwsh install-tool.ps1 MathiasCodes/repmon-rust
 
 .EXAMPLE
-    pwsh install-tool.ps1 MathiasCodes/vpn-watch -App -Restart
+    pwsh install-tool.ps1 MathiasCodes/vpn-watch -Restart
 
 .EXAMPLE
-    pwsh install-tool.ps1 -FromFile target\docker-windows\release\vpn-watch.exe -App
+    pwsh install-tool.ps1 -FromFile target\docker-windows\release\vpn-watch.exe
+
+.EXAMPLE
+    pwsh install-tool.ps1 MathiasCodes/repmon-rust -Cli
 
 .EXAMPLE
     pwsh install-tool.ps1 -All
 
 .NOTES
-    Version: 1.0.0
+    Version: 1.1.0
     Author:  Mathias Koch
-    Date:    2026-12-18
+    Date:    2026-12-21
 #>
 [CmdletBinding(DefaultParameterSetName = 'Release')]
 param(
@@ -93,6 +105,10 @@ param(
     [Parameter(ParameterSetName = 'Release')]
     [Parameter(ParameterSetName = 'File')]
     [switch]$App,
+
+    [Parameter(ParameterSetName = 'Release')]
+    [Parameter(ParameterSetName = 'File')]
+    [switch]$Cli,
 
     [Parameter(ParameterSetName = 'Release')]
     [Parameter(ParameterSetName = 'File')]
@@ -124,9 +140,14 @@ if ($Help) {
     exit 0
 }
 if (-not $IsWindows) {
-    Write-Error 'install-tool.ps1 supports Windows only; use install-tool.sh on Linux.'
+    Write-Error 'install-tool.ps1 supports Windows only; use install-tool.sh on Linux.' -ErrorAction Continue
     exit 1
 }
+if ($App -and $Cli) {
+    Write-Error '-App and -Cli exclude each other.' -ErrorAction Continue
+    exit 2
+}
+$RequestedKind = if ($App) { 'app' } elseif ($Cli) { 'cli' } else { '' }
 
 $BinDir = if ($env:INSTALL_TOOL_BIN_DIR) { $env:INSTALL_TOOL_BIN_DIR } else { Join-Path $HOME '.local\bin' }
 $AppRoot = if ($env:INSTALL_TOOL_APP_DIR) { $env:INSTALL_TOOL_APP_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs' }
@@ -182,6 +203,59 @@ function Get-Receipts {
     }
 }
 
+# Return the receipts of a tool, at most one per kind.
+function Get-ToolReceipts([string]$ToolName) {
+    foreach ($kind in 'cli', 'app') {
+        $path = Get-ReceiptPath $ToolName $kind
+        if (Test-Path -LiteralPath $path) { Get-Content -Raw $path | ConvertFrom-Json }
+    }
+}
+
+# Decide the kind before anything is downloaded: the requested kind wins,
+# otherwise the kind the tool is installed as. Install is empty when the
+# release manifest decides; Remove is the other installation to remove.
+function Get-KindPlan([string]$ToolName, [string]$Requested) {
+    $installed = @(Get-ToolReceipts $ToolName | ForEach-Object kind)
+    if (-not $Requested) {
+        if ($installed.Count -gt 1) { throw "$ToolName is installed as both app and cli; use -App or -Cli to keep one" }
+        return @{ Install = $(if ($installed.Count -eq 1) { $installed[0] } else { '' }); Remove = '' }
+    }
+    $other = @($installed | Where-Object { $_ -ne $Requested })
+    return @{ Install = $Requested; Remove = $(if ($other.Count -gt 0) { $other[0] } else { '' }) }
+}
+
+# Return the kind a release archive declares in install-tool.json, or ''.
+function Get-ManifestKind([string]$Payload) {
+    $manifest = Join-Path $Payload 'install-tool.json'
+    if (-not (Test-Path -LiteralPath $manifest)) { return '' }
+    $json = Get-Content -Raw $manifest | ConvertFrom-Json
+    $kind = if ($json.PSObject.Properties['kind']) { $json.kind } else { '' }
+    if ($kind -notin 'cli', 'app') { throw "Invalid kind in install-tool.json: '$kind'" }
+    return $kind
+}
+
+function Get-ShortcutPath([string]$ToolName) {
+    return Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\$ToolName.lnk"
+}
+
+# Remove a tool's installation of the given kind after it was installed as
+# the other kind.
+function Remove-Installation([string]$ToolName, [string]$Kind) {
+    $path = if ($Kind -eq 'app') { Join-Path $AppRoot $ToolName } else { Join-Path $BinDir "$ToolName.exe" }
+    if ($DryRun) {
+        Write-Info "Would remove the $Kind installation in $path"
+        return
+    }
+    Remove-Item -LiteralPath (Get-ReceiptPath $ToolName $Kind) -Force -ErrorAction SilentlyContinue
+    if ($Kind -eq 'app') { Remove-Item -LiteralPath (Get-ShortcutPath $ToolName) -Force -ErrorAction SilentlyContinue }
+    try {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop }
+        Write-Success "Removed the $Kind installation in $path"
+    } catch {
+        Write-Warning "Could not remove $path completely; delete it once $ToolName has stopped"
+    }
+}
+
 # Replace a file without writing through it: stage beside the destination,
 # rename a (possibly running) executable out of the way, then move.
 function Install-File([string]$Source, [string]$Destination) {
@@ -208,8 +282,7 @@ function Install-File([string]$Source, [string]$Destination) {
 }
 
 function New-StartMenuShortcut([string]$ToolName, [string]$Executable) {
-    $programs = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
-    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $programs "$ToolName.lnk"))
+    $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Get-ShortcutPath $ToolName))
     $shortcut.TargetPath = $Executable
     $shortcut.WorkingDirectory = Split-Path -Parent $Executable
     $shortcut.Save()
@@ -228,28 +301,27 @@ function Restart-Tool([string]$ToolName, [string]$Executable) {
 }
 
 # Install a payload directory with the executable at its root.
-function Install-Payload([string]$Payload, [string]$ToolName, [string]$ToolRepo, [string]$ToolVersion, [bool]$AsApp) {
-    $kind = if ($AsApp) { 'app' } else { 'cli' }
+function Install-Payload([string]$Payload, [string]$ToolName, [string]$ToolRepo, [string]$ToolVersion, [string]$Kind) {
     if (-not (Test-Path -LiteralPath (Join-Path $Payload "$ToolName.exe"))) {
         throw "$ToolName.exe not found in the package"
     }
-    $exe = if ($AsApp) { Join-Path $AppRoot "$ToolName\$ToolName.exe" } else { Join-Path $BinDir "$ToolName.exe" }
+    $exe = if ($Kind -eq 'app') { Join-Path $AppRoot "$ToolName\$ToolName.exe" } else { Join-Path $BinDir "$ToolName.exe" }
     if ($DryRun) {
-        Write-Info "Would install $ToolName $ToolVersion ($kind) to $(Split-Path -Parent $exe)"
+        Write-Info "Would install $ToolName $ToolVersion ($Kind) to $(Split-Path -Parent $exe)"
         return
     }
 
     $wasRunning = [bool](Get-Process -Name $ToolName -ErrorAction SilentlyContinue)
-    if ($AsApp) {
+    if ($Kind -eq 'app') {
         $root = (Resolve-Path -LiteralPath $Payload).Path
-        Get-ChildItem -LiteralPath $root -Recurse -File | ForEach-Object {
+        Get-ChildItem -LiteralPath $root -Recurse -File | Where-Object FullName -NE (Join-Path $root 'install-tool.json') | ForEach-Object {
             Install-File $_.FullName (Join-Path $AppRoot (Join-Path $ToolName $_.FullName.Substring($root.Length + 1)))
         }
         New-StartMenuShortcut $ToolName $exe
     } else {
         Install-File (Join-Path $Payload "$ToolName.exe") $exe
     }
-    Write-Receipt $ToolName $kind $ToolRepo $ToolVersion
+    Write-Receipt $ToolName $Kind $ToolRepo $ToolVersion
     Write-Success "Installed $ToolName $ToolVersion to $(Split-Path -Parent $exe)"
 
     if ($wasRunning) {
@@ -276,7 +348,7 @@ function Get-ExpectedSha256($Release, $Asset, [string]$ToolRepo) {
     throw "$($Asset.name) is not listed in SHA256SUMS"
 }
 
-function Install-Release([string]$ToolRepo, [string]$ToolVersion, [string]$ToolName, [bool]$AsApp, [string]$WorkDir) {
+function Install-Release([string]$ToolRepo, [string]$ToolVersion, [string]$ToolName, [string]$Requested, [string]$WorkDir) {
     $url = if ($ToolVersion) { "$ApiUrl/repos/$ToolRepo/releases/tags/v$($ToolVersion.TrimStart('v'))" } else { "$ApiUrl/repos/$ToolRepo/releases/latest" }
     Write-Verbose "Fetching $url"
     try {
@@ -301,8 +373,10 @@ function Install-Release([string]$ToolRepo, [string]$ToolVersion, [string]$ToolN
         if ($ToolName -eq $asset.name -or -not $ToolName) { throw "Cannot derive the binary name from $($asset.name); use -Name" }
     }
 
-    $receipt = Get-ReceiptPath $ToolName $(if ($AsApp) { 'app' } else { 'cli' })
-    if (-not $Force -and (Test-Path -LiteralPath $receipt) -and ((Get-Content -Raw $receipt | ConvertFrom-Json).version -eq $releaseVersion)) {
+    $plan = Get-KindPlan $ToolName $Requested
+    $receipt = Get-ReceiptPath $ToolName $plan.Install
+    if (-not $Force -and $plan.Install -and -not $plan.Remove -and (Test-Path -LiteralPath $receipt) -and
+        ((Get-Content -Raw $receipt | ConvertFrom-Json).version -eq $releaseVersion)) {
         Write-Success "$ToolName $releaseVersion is already installed"
         return
     }
@@ -317,7 +391,22 @@ function Install-Release([string]$ToolRepo, [string]$ToolVersion, [string]$ToolN
 
     $payload = Join-Path $WorkDir 'payload'
     Expand-Archive -LiteralPath $archive -DestinationPath $payload -Force
-    Install-Payload $payload $ToolName $ToolRepo $releaseVersion $AsApp
+    $declared = Get-ManifestKind $payload
+    $kind = $plan.Install
+    if (-not $kind) {
+        $kind = if ($declared) { $declared } else { 'cli' }
+    } elseif (-not $Requested -and $declared -and $declared -ne $kind) {
+        Write-Warning "$ToolName is installed as $kind, but the release declares $declared; use $(@{ app = '-App'; cli = '-Cli' }[$declared]) to move it"
+    }
+    Install-Kind $payload $ToolName $ToolRepo $releaseVersion $kind $plan.Remove
+}
+
+# Install the payload as the given kind and remove the installation of the
+# other kind, if there is one.
+function Install-Kind([string]$Payload, [string]$ToolName, [string]$ToolRepo, [string]$ToolVersion, [string]$Kind, [string]$RemoveKind) {
+    if ($RemoveKind) { Write-Info "Moving $ToolName from $RemoveKind to $Kind" }
+    Install-Payload $Payload $ToolName $ToolRepo $ToolVersion $Kind
+    if ($RemoveKind) { Remove-Installation $ToolName $RemoveKind }
 }
 
 $workDir = Join-Path ([IO.Path]::GetTempPath()) "install-tool-$PID"
@@ -331,21 +420,25 @@ try {
         'Release' {
             New-Item -ItemType Directory -Force -Path $workDir | Out-Null
             $script:Token = Get-GitHubToken
-            Install-Release $Repo $Version $Name $App.IsPresent $workDir
+            Install-Release $Repo $Version $Name $RequestedKind $workDir
         }
         'File' {
             New-Item -ItemType Directory -Force -Path (Join-Path $workDir 'payload') | Out-Null
             $file = (Resolve-Path -LiteralPath $FromFile).Path
             $toolName = if ($Name) { $Name } else { [IO.Path]::GetFileNameWithoutExtension($file) }
-            $receipt = Get-ReceiptPath $toolName $(if ($App) { 'app' } else { 'cli' })
-            $toolRepo = if (Test-Path -LiteralPath $receipt) { (Get-Content -Raw $receipt | ConvertFrom-Json).repo } else { '' }
+            $plan = Get-KindPlan $toolName $RequestedKind
+            $kind = if ($plan.Install) { $plan.Install } else { 'cli' }
+            $known = @(Get-ToolReceipts $toolName | ForEach-Object repo | Where-Object { $_ })
+            $toolRepo = if ($known.Count -gt 0) { $known[0] } else { '' }
             Copy-Item -LiteralPath $file -Destination (Join-Path $workDir "payload\$toolName.exe")
-            Install-Payload (Join-Path $workDir 'payload') $toolName $toolRepo 'local' $App.IsPresent
+            Install-Kind (Join-Path $workDir 'payload') $toolName $toolRepo 'local' $kind $plan.Remove
         }
         'All' {
             $script:Token = Get-GitHubToken
             $failed = 0
-            foreach ($receipt in @(Get-Receipts)) {
+            # A tool installed as both kinds has two receipts; Install-Release
+            # reports that once.
+            foreach ($receipt in @(Get-Receipts | Sort-Object name -Unique)) {
                 if (-not $receipt.repo) {
                     Write-Warning "Skipping $($receipt.name): installed from a file without a known repository"
                     continue
@@ -353,7 +446,7 @@ try {
                 $toolDir = Join-Path $workDir $receipt.name
                 New-Item -ItemType Directory -Force -Path $toolDir | Out-Null
                 try {
-                    Install-Release $receipt.repo '' $receipt.name ($receipt.kind -eq 'app') $toolDir
+                    Install-Release $receipt.repo '' $receipt.name '' $toolDir
                 } catch {
                     Write-Warning "$($receipt.name): $_"
                     $failed++

@@ -95,6 +95,7 @@ git tag -d v1.2.0
 | `binary` | required | Binary target to release |
 | `package` | `binary` | Cargo package containing the binary |
 | `display-name` | `binary` | Name in the release title |
+| `kind` | `cli` | `app` makes `install-tool` use the app layout, see below |
 | `targets` | Windows and Linux x86_64 | Target triples to build |
 | `toolchain` | `stable` | Rust toolchain |
 | `run-tests` | `true` | Run `cargo test` on each target first |
@@ -110,13 +111,22 @@ git tag -d v1.2.0
 An OS prefix limits the entry to that OS. Without a destination, the path
 relative to the repository root is kept; a destination ending in `/` is a
 directory, otherwise a file name. Linux apps put desktop entries and icons
-under `share/`, which `install-tool.sh --app` installs; `@BINARY@` in a
+under `share/`, which `install-tool.sh` installs for apps; `@BINARY@` in a
 desktop entry is replaced with the installed binary path:
 
 ```yaml
       extra-files: |
         linux: resources/linux/*.desktop => share/applications/
         linux: resources/cheatbox.svg => share/icons/hicolor/scalable/apps/io.github.cheatbox.Cheatbox.svg
+```
+
+Apps (tray or GUI tools) set `kind: app`. The archive then contains an
+`install-tool.json` with `{"kind": "app"}`, so the installer uses the app
+layout without `--app`. CLI archives get no such file:
+
+```yaml
+      binary: vpn-watch
+      kind: app
 ```
 
 winstow keeps the asset names its WinGet manifests use:
@@ -132,24 +142,33 @@ winstow keeps the asset names its WinGet manifests use:
 ## Installing tools
 
 ```bash
-./install-tool.sh MathiasCodes/repmon-rust          # latest release, CLI tool
+./install-tool.sh MathiasCodes/repmon-rust          # latest release
 ./install-tool.sh MathiasCodes/repmon-rust 1.2.0    # specific version
-./install-tool.sh --app --restart MathiasCodes/vpn-watch
-./install-tool.sh --app --from-file target/docker-windows/release/vpn-watch.exe
+./install-tool.sh --restart MathiasCodes/vpn-watch
+./install-tool.sh --from-file target/docker-windows/release/vpn-watch.exe
 ./install-tool.sh --all                             # update everything installed
 ./install-tool.sh --list
 ```
 
 ```powershell
 pwsh install-tool.ps1 MathiasCodes/repmon-rust
-pwsh install-tool.ps1 MathiasCodes/vpn-watch -App -Restart
+pwsh install-tool.ps1 MathiasCodes/vpn-watch -Restart
 pwsh install-tool.ps1 -All
 ```
 
 | Kind | Windows | Linux |
 |---|---|---|
 | CLI tool | `~\.local\bin\<binary>.exe` | `~/.local/bin/<binary>` |
-| App (`--app`) | `%LOCALAPPDATA%\Programs\<binary>\` and a Start-menu shortcut | `~/.local/bin/<binary>` and `share/` files in `~/.local/share` |
+| App | `%LOCALAPPDATA%\Programs\<binary>\` and a Start-menu shortcut | `~/.local/bin/<binary>` and `share/` files in `~/.local/share` |
+
+The kind comes from `--app` or `--cli` (`-App`, `-Cli`), otherwise from an
+existing installation of the tool, otherwise from the release (`kind` input
+above); without any of these the tool is installed as a CLI tool. Updates
+therefore keep the kind without a switch. A switch against an existing
+installation moves the tool: the new kind is installed, the old installation
+(files, receipt, Start-menu shortcut or desktop entries) removed. A tool
+found installed as both kinds is not updated until a switch says which one
+to keep.
 
 `INSTALL_TOOL_BIN_DIR` and `INSTALL_TOOL_APP_DIR` override the directories.
 Private repositories need a token: `GH_TOKEN` or `GITHUB_TOKEN`, otherwise

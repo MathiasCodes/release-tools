@@ -1,6 +1,6 @@
 # Release and deployment concept for MathiasCodes tools
 
-Status: decided (D1–D7), implemented in this repository, 2026-12-18
+Status: decided (D1–D8), implemented in this repository, 2026-12-21
 
 ## 1. Scope and principles
 
@@ -11,8 +11,8 @@ installed:
 |---|---|---|---|---|---|
 | Sinota | `MathiasCodes/Sinota` | public | CLI (TUI) | Windows, Linux | `install-tool` |
 | repmon | `MathiasCodes/repmon-rust` | private | CLI (TUI) | Windows, Linux | `install-tool` |
-| vpn-watch | `MathiasCodes/vpn-watch` | public | app (tray) | Windows | `install-tool --app` |
-| cheatbox | `MathiasCodes/cheatbox-rust` | private | app (GUI) | Windows, Linux | `install-tool --app` |
+| vpn-watch | `MathiasCodes/vpn-watch` | public | app (tray) | Windows | `install-tool` |
+| cheatbox | `MathiasCodes/cheatbox-rust` | private | app (GUI) | Windows, Linux | `install-tool` |
 | winstow | `MathiasCodes/winstow` | public | CLI | Windows | WinGet or `install-tool` |
 
 Principles:
@@ -73,9 +73,9 @@ flowchart LR
     linapp["Apps on Linux<br>~/.local/bin<br>+ desktop entries and icons in ~/.local/share"]
 
     release -->|"download, verify"| installer
-    installer --> cli
-    installer -->|"--app"| winapp
-    installer -->|"--app"| linapp
+    installer -->|"kind cli"| cli
+    installer -->|"kind app"| winapp
+    installer -->|"kind app"| linapp
 ```
 
 Paths use forward slashes on both platforms; on Windows, `~` is
@@ -189,6 +189,9 @@ flowchart LR
   subdirectories. Linux apps ship desktop entries and icons under `share/`
   (`share/applications/`, `share/icons/…`), so the installer can copy the XDG
   layout as it is.
+- Apps (input `kind: app`) get an `install-tool.json` with `{"kind": "app"}`
+  at the archive root, which tells the installer to use the app layout (D8).
+  CLI archives contain no such file, so their layout stays as it was.
 
 ### 5.4 Failure handling
 
@@ -239,11 +242,21 @@ receipts: `install-tool.sh` (Linux and Git Bash) and `install-tool.ps1`
 ```bash
 install-tool.sh MathiasCodes/repmon-rust            # latest release
 install-tool.sh MathiasCodes/repmon-rust 1.2.0      # specific version
-install-tool.sh --app --restart MathiasCodes/vpn-watch
-install-tool.sh --app --from-file target/docker-windows/release/vpn-watch.exe
+install-tool.sh --restart MathiasCodes/vpn-watch
+install-tool.sh --from-file target/docker-windows/release/vpn-watch.exe
 install-tool.sh --all                               # update everything installed
 install-tool.sh --list
 ```
+
+The **kind** (D8) is `--app` or `--cli` if given, otherwise the kind of an
+existing installation of the tool (its receipt), otherwise the kind the
+release declares in `install-tool.json`, otherwise CLI tool. A switch against
+an existing installation of the other kind moves the tool: after the new kind
+is installed, the old installation (files, receipt, Start-menu shortcut, or
+on Linux the desktop entries the archive names) is removed. A tool installed
+as both kinds is refused until a switch says which one to keep. If the
+release declares a different kind than the installed one, the installer keeps
+the installed kind and warns.
 
 1. **Select** the release (latest or the given version) through the GitHub API
    and the archive for this machine's target triple. On Windows, winstow's
@@ -257,7 +270,7 @@ install-tool.sh --list
    allows; leftovers are removed on the next run. Updates therefore never need
    to stop a process. With `--restart`, a running instance is stopped and the
    new version started.
-4. **App layout** (`--app`): on Windows, the whole archive goes to the app
+4. **App layout**: on Windows, the whole archive goes to the app
    directory and a Start-menu shortcut is created or updated. On Linux, the
    `share/` files are installed with `@BINARY@` in desktop entries replaced by
    the installed binary path, and the desktop database is refreshed.
@@ -281,12 +294,14 @@ repositories alike.
 `--from-file` installs a locally built binary with the same layout, e.g. after
 a Docker build for testing. The receipt records the version `local` and keeps
 the repository of an earlier receipt, so a later `--all` returns to the latest
-release. Building stays outside the installer.
+release. A bare binary has no manifest, so the kind comes from an existing
+installation; only the first local installation of an app needs `--app`.
+Building stays outside the installer.
 
 ### 6.6 New machines
 
 Updating needs no list, because `--all` works from the receipts. To set up a
-new machine, a list of tools (`repo [--app]` per line) is kept in the dotfiles
+new machine, a list of tools (one repository per line) is kept in the dotfiles
 repository managed by winstow, not in the tool repositories.
 
 ## 7. WinGet for winstow
@@ -324,6 +339,7 @@ release: same asset names, same ZIP layout (`unzip -l`).
 - Manage its own autostart if it needs one, e.g. `vpn-watch autostart on|off`
   writing the per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
   value.
+- Apps: set `kind: app` in `release.yml` (D8).
 - Linux apps: ship desktop entries with an `@BINARY@` placeholder and their
   icons via `extra-files` under `share/`.
 - State the glibc floor in the README if the tool has a Linux build (D6).
@@ -441,3 +457,29 @@ and checksums and is the closest to a Rust standard, but it fits worse here:
 **Consequences:** This repository maintains the workflows and installers
 itself; tool repositories reference them by tag (`@v1`), or by commit SHA
 with the tag as a comment where a repository pins every action that way.
+
+### D8 The release declares the installation kind (2026-12-21)
+
+**Decision:** Whether a tool is installed as a CLI tool or an app is declared
+by its release: the release workflow input `kind: app` puts an
+`install-tool.json` into the archive. The installer takes the kind from
+`--app`/`--cli`, then from an existing installation, then from the release,
+and defaults to CLI tool. A switch against an existing installation of the
+other kind moves the tool instead of installing it twice.
+
+**Rationale:** The kind is a property of the tool, not of the installation
+run. With `--app` as the only source, forgetting the switch installed an app
+unnoticed as a CLI tool, and an update without the switch installed it a
+second time beside the app; `--all` then kept both copies up to date.
+
+**Consequences:** Apps set `kind: app` in `release.yml`; until their next
+release, existing installations keep their kind through the receipt. CLI
+archives are unchanged, which keeps winstow's WinGet layout. `--from-file`
+installs a bare binary and still needs `--app` for the first installation of
+an app.
+
+**Alternatives considered:** only protecting existing installations through
+their receipts, which does not help on first installation; and detecting the
+kind from the Windows PE subsystem (GUI or console), which has no Linux
+counterpart and makes the kind an implicit side effect of
+`windows_subsystem`.

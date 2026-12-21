@@ -21,6 +21,10 @@ on:
         description: Name used in the release title; empty means the same as binary
         type: string
         default: ''
+      kind:
+        description: How install-tool installs the binary, cli or app
+        type: string
+        default: cli
       targets:
         description: JSON array of target triples to build
         type: string
@@ -102,7 +106,12 @@ jobs:
           TARGETS: ${{ inputs.targets }}
           ARCHIVE_NAME: ${{ inputs.archive-name }}
           BARE_BINARY: ${{ inputs.bare-binary }}
+          KIND: ${{ inputs.kind }}
         run: |
+          if [[ "$KIND" != cli && "$KIND" != app ]]; then
+            echo "::error::kind must be cli or app, not '$KIND'."
+            exit 1
+          fi
           count=$(jq 'length' <<<"$TARGETS")
           if (( count == 0 )); then
             echo "::error::targets must name at least one target."
@@ -273,6 +282,7 @@ jobs:
           ARCHIVE_NAME: ${{ inputs.archive-name }}
           EXTRA_FILES: ${{ inputs.extra-files }}
           BARE_BINARY: ${{ inputs.bare-binary }}
+          KIND: ${{ inputs.kind }}
           OS: ${{ runner.os }}
         run: |
           name=${ARCHIVE_NAME//\{binary\}/$BINARY}
@@ -330,6 +340,12 @@ jobs:
               cp -- "$source" "$target_path"
             done
           done <<<"$EXTRA_FILES"
+
+          # Tells install-tool to use the app layout. CLI archives stay
+          # without it, so their layout is unchanged (winstow, WinGet).
+          if [[ "$KIND" == app ]]; then
+            printf '{"kind": "app"}\n' >"$stage/install-tool.json"
+          fi
 
           # Flat archives: the binary sits at the archive root.
           if [[ "$OS" == Windows ]]; then
