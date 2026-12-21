@@ -13,6 +13,13 @@ Why it is built this way, and the decisions behind it:
 ## Using the workflows in a tool repository
 
 Reference the workflows by a tag of this repository (`@v1`), never by a branch.
+Repositories that pin every action to a commit SHA (Sinota) pin these
+workflows the same way, with the tag as a comment, and use the same commit in
+CI and release:
+
+```yaml
+    uses: MathiasCodes/release-tools/.github/workflows/rust-release.yml@<commit-sha> # v1.0.0
+```
 
 ### CI
 
@@ -156,6 +163,8 @@ only. Both scripts write and read the same receipts
 
 ## Versioning of this repository
 
-Tool repositories reference `@v1`. Compatible changes move the `v1` tag
-forward (`git tag -f v1 && git push -f origin v1`) after a release tag
-`v1.x.y`; incompatible changes to inputs or archive layout get `v2`.
+Releases are tagged `v1.x.y`; the first, `v1.0.0`, was confirmed by the
+Sinota 0.190.0 release. Tool repositories reference `@v1` (or a pinned
+commit SHA). Compatible changes get a new `v1.x.y` tag and move the `v1` tag
+forward (`git tag -f v1 && git push -f origin v1`); incompatible changes to
+inputs or archive layout get `v2`.

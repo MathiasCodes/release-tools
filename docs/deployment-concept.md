@@ -439,4 +439,5 @@ and checksums and is the closest to a Rust standard, but it fits worse here:
   development pace has slowed.
 
 **Consequences:** This repository maintains the workflows and installers
-itself; tool repositories reference them by tag (`@v1`).
+itself; tool repositories reference them by tag (`@v1`), or by commit SHA
+with the tag as a comment where a repository pins every action that way.
