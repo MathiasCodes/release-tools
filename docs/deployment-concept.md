@@ -300,9 +300,10 @@ Building stays outside the installer.
 
 ### 6.6 New machines
 
-Updating needs no list, because `--all` works from the receipts. To set up a
-new machine, a list of tools (one repository per line) is kept in the dotfiles
-repository managed by winstow, not in the tool repositories.
+A new machine is set up by installing each tool once by hand. From then on,
+`--all` keeps them up to date from the receipts, so no list of tools is
+needed. If one becomes useful, it belongs in the dotfiles repository managed
+by winstow, not in the tool repositories.
 
 ## 7. WinGet for winstow
 
