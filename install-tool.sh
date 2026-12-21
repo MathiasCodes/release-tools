@@ -559,6 +559,16 @@ restart_tool() {
     success "Started $1"
 }
 
+# Print the path of the installed executable.
+# Arguments: $1 binary name, $2 kind (cli|app)
+executable_path() {
+    if [[ "$2" == "app" && "$OS_KIND" == "windows" ]]; then
+        printf '%s\n' "$APP_ROOT/$1/$1$EXE"
+    else
+        printf '%s\n' "$BIN_DIR/$1$EXE"
+    fi
+}
+
 # Install an extracted payload (a directory with the binary at its root).
 # Arguments: $1 payload directory, $2 binary name, $3 repo, $4 version,
 #            $5 kind (cli|app)
@@ -567,11 +577,7 @@ install_payload() {
     local was_running=0 exe file
     [[ -f "$payload/$name$EXE" ]] || error "$name$EXE not found in the package"
 
-    if [[ "$kind" == "app" && "$OS_KIND" == "windows" ]]; then
-        exe="$APP_ROOT/$name/$name$EXE"
-    else
-        exe="$BIN_DIR/$name$EXE"
-    fi
+    exe=$(executable_path "$name" "$kind")
 
     if [[ $DRY_RUN -eq 1 ]]; then
         info "Would install $name $version ($kind) to $(dirname -- "$exe")"
@@ -660,6 +666,11 @@ install_release() {
         receipt=$(receipt_path "$name" "$INSTALL_KIND")
         if [[ -f "$receipt" && "$(receipt_field "$receipt" version)" == "$version" ]]; then
             success "$name $version is already installed"
+            # A running instance may still be an earlier version that an
+            # update without --restart moved aside.
+            if [[ $RESTART -eq 1 && $DRY_RUN -eq 0 ]] && is_running "$name"; then
+                restart_tool "$name" "$(executable_path "$name" "$INSTALL_KIND")"
+            fi
             return 0
         fi
     fi

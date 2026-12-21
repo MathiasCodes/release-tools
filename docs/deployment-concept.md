@@ -269,7 +269,9 @@ the installed kind and warns.
    executable is renamed to `<binary>.exe.old-<pid>` first, which Windows
    allows; leftovers are removed on the next run. Updates therefore never need
    to stop a process. With `--restart`, a running instance is stopped and the
-   new version started.
+   new version started. This also happens when the version is already
+   installed, since the running instance may still be an earlier version that
+   an update without `--restart` moved aside.
 4. **App layout**: on Windows, the whole archive goes to the app
    directory and a Start-menu shortcut is created or updated. On Linux, the
    `share/` files are installed with `@BINARY@` in desktop entries replaced by

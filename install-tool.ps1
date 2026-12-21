@@ -300,12 +300,16 @@ function Restart-Tool([string]$ToolName, [string]$Executable) {
     Write-Success "Started $ToolName"
 }
 
+function Get-ExecutablePath([string]$ToolName, [string]$Kind) {
+    if ($Kind -eq 'app') { Join-Path $AppRoot "$ToolName\$ToolName.exe" } else { Join-Path $BinDir "$ToolName.exe" }
+}
+
 # Install a payload directory with the executable at its root.
 function Install-Payload([string]$Payload, [string]$ToolName, [string]$ToolRepo, [string]$ToolVersion, [string]$Kind) {
     if (-not (Test-Path -LiteralPath (Join-Path $Payload "$ToolName.exe"))) {
         throw "$ToolName.exe not found in the package"
     }
-    $exe = if ($Kind -eq 'app') { Join-Path $AppRoot "$ToolName\$ToolName.exe" } else { Join-Path $BinDir "$ToolName.exe" }
+    $exe = Get-ExecutablePath $ToolName $Kind
     if ($DryRun) {
         Write-Info "Would install $ToolName $ToolVersion ($Kind) to $(Split-Path -Parent $exe)"
         return
@@ -378,6 +382,11 @@ function Install-Release([string]$ToolRepo, [string]$ToolVersion, [string]$ToolN
     if (-not $Force -and $plan.Install -and -not $plan.Remove -and (Test-Path -LiteralPath $receipt) -and
         ((Get-Content -Raw $receipt | ConvertFrom-Json).version -eq $releaseVersion)) {
         Write-Success "$ToolName $releaseVersion is already installed"
+        # A running instance may still be an earlier version that an update
+        # without -Restart moved aside.
+        if ($Restart -and -not $DryRun -and (Get-Process -Name $ToolName -ErrorAction SilentlyContinue)) {
+            Restart-Tool $ToolName (Get-ExecutablePath $ToolName $plan.Install)
+        }
         return
     }
 
