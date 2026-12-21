@@ -279,7 +279,10 @@ the installed kind and warns.
 5. **Receipt**: each installation writes `.<binary>.install.json` (name, kind,
    repository, version, date) beside the installed binary. `--all` updates
    every tool with a receipt; `--list` shows them. An installed version is not
-   installed again unless `--force` is given.
+   installed again unless `--force` is given or the repository differs from
+   the receipt's: installing a tool from another repository (e.g. after
+   `cheatbox-rust` became `cheatbox`) reinstalls it and records the new
+   repository, so `--all` follows it from then on.
 
 ### 6.4 Private repositories
 

@@ -632,7 +632,7 @@ expected_sha256() {
 # Install the release of REPO matching VERSION (latest if empty).
 install_release() {
     local release="$TMP_DIR/release.json" url tag version
-    local matches asset_id asset_name asset_digest expected actual name receipt declared
+    local matches asset_id asset_name asset_digest expected actual name receipt declared previous_repo=""
     if [[ -z "$VERSION" ]]; then
         url="$API_URL/repos/$REPO/releases/latest"
     else
@@ -662,9 +662,13 @@ install_release() {
     fi
 
     plan_kind "$name"
-    if [[ $FORCE -eq 0 && -n "$INSTALL_KIND" && -z "$REMOVE_KIND" ]]; then
+    if [[ -n "$INSTALL_KIND" && -z "$REMOVE_KIND" ]]; then
         receipt=$(receipt_path "$name" "$INSTALL_KIND")
-        if [[ -f "$receipt" && "$(receipt_field "$receipt" version)" == "$version" ]]; then
+        [[ -f "$receipt" ]] && previous_repo=$(receipt_field "$receipt" repo)
+        # GitHub repository names are case-insensitive.
+        if [[ -n "$previous_repo" && "${previous_repo,,}" != "${REPO,,}" ]]; then
+            info "Moving $name from $previous_repo to $REPO"
+        elif [[ $FORCE -eq 0 && -f "$receipt" && "$(receipt_field "$receipt" version)" == "$version" ]]; then
             success "$name $version is already installed"
             # A running instance may still be an earlier version that an
             # update without --restart moved aside.

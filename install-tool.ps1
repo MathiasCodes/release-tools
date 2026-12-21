@@ -379,8 +379,13 @@ function Install-Release([string]$ToolRepo, [string]$ToolVersion, [string]$ToolN
 
     $plan = Get-KindPlan $ToolName $Requested
     $receipt = Get-ReceiptPath $ToolName $plan.Install
-    if (-not $Force -and $plan.Install -and -not $plan.Remove -and (Test-Path -LiteralPath $receipt) -and
-        ((Get-Content -Raw $receipt | ConvertFrom-Json).version -eq $releaseVersion)) {
+    $installed = if ($plan.Install -and -not $plan.Remove -and (Test-Path -LiteralPath $receipt)) {
+        Get-Content -Raw $receipt | ConvertFrom-Json
+    }
+    # -ne compares case-insensitively, like GitHub repository names.
+    if ($installed -and $installed.repo -and $installed.repo -ne $ToolRepo) {
+        Write-Info "Moving $ToolName from $($installed.repo) to $ToolRepo"
+    } elseif (-not $Force -and $installed -and $installed.version -eq $releaseVersion) {
         Write-Success "$ToolName $releaseVersion is already installed"
         # A running instance may still be an earlier version that an update
         # without -Restart moved aside.
